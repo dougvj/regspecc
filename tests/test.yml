@@ -1,0 +1,31 @@
+- name: Example
+  description: Example Description
+  regs:
+    - name: Register
+      description: test
+      byte_offset: 0x0
+      fields:
+        - name: boolean
+          description: A boolean value
+          bit_offset: 0
+          bit_width: 1
+        - name: quad
+          description: A four value
+          bit_offset: 1
+          bit_width: 2
+          named_values:
+            - name: first
+              value: 0
+            - name: second
+              value: 1
+            - name: third
+              value: 2
+            - name: fourth
+              value: 3
+        - name: remaining
+          description: The remaining bits
+          bit_offset: 3
+          bit_width: 29
+          named_values:
+            - name: reset
+            - value: 0x1ffffff
