@@ -110,6 +110,66 @@ void report_parser_problem(yaml_parser_t *parser) {
 
 #define MAX_KEY_LEN 1024
 
+// Append a new zero-initialized reg_type to a spec and return a pointer
+// to it. Invalidates any previously-returned pointer into spec->reg_types
+// — the caller must not cache such pointers across the call.
+static struct reg_type *append_reg_type(struct reg_spec *spec) {
+  spec->num_reg_types++;
+  spec->reg_types =
+      realloc(spec->reg_types, spec->num_reg_types * sizeof(struct reg_type));
+  struct reg_type *t = &spec->reg_types[spec->num_reg_types - 1];
+  memset(t, 0, sizeof(*t));
+  t->bit_width = BIT_OFFSET_INVALID;
+  return t;
+}
+
+// Lazily allocate the reg_type backing a reg that uses inline layout
+// (fields, bit_width, or register-level named_values). Returns the
+// existing one if already created for this reg. Uses the same append
+// path as named types — anonymous vs named differ only in when `name`
+// gets set.
+static struct reg_type *ensure_reg_type(struct reg_spec *spec,
+                                        struct reg_type **cur) {
+  if (*cur == NULL) {
+    *cur = append_reg_type(spec);
+  }
+  return *cur;
+}
+
+// Resolve each reg's type_name to a pointer into spec->reg_types. Runs
+// once after parse completes and no more reallocs will occur, so the
+// pointers stay valid. Returns false if any reg references a type_name
+// that does not exist.
+static bool resolve_reg_types(struct reg_spec *spec) {
+  bool ok = true;
+  for (int i = 0; i < spec->num_regs; i++) {
+    struct reg *r = &spec->regs[i];
+    if (r->type_name == NULL) {
+      fprintf(stderr,
+              "Register '%s' has no resolvable type (no inline layout and "
+              "no `type:` reference)\n",
+              r->name ? r->name : "(unnamed)");
+      ok = false;
+      continue;
+    }
+    r->type = NULL;
+    for (int j = 0; j < spec->num_reg_types; j++) {
+      struct reg_type *t = &spec->reg_types[j];
+      if (t->name && strcmp(t->name, r->type_name) == 0) {
+        r->type = t;
+        break;
+      }
+    }
+    if (r->type == NULL) {
+      fprintf(stderr,
+              "Register '%s' references unknown reg_type '%s'\n",
+              r->name ? r->name : "(unnamed)", r->type_name);
+      ok = false;
+    }
+  }
+  return ok;
+}
+
 struct reg_spec *parse_yaml(const char *filename, int *num_reg_specs) {
   FILE *input = fopen(filename, "r");
   if (!input) {
@@ -137,6 +197,10 @@ struct reg_spec *parse_yaml(const char *filename, int *num_reg_specs) {
     STATE_FIELD,
     STATE_FIELD_MAP,
     STATE_FIELD_MAP_STR_VAL,
+    STATE_REG_TYPE,
+    STATE_REG_TYPE_LIST,
+    STATE_REG_TYPE_MAP,
+    STATE_REG_TYPE_MAP_STR_VAL,
   } state = STATE_START;
   enum parse_states end_named_value_state = STATE_START;
   static __attribute((unused)) const char *STATE_STR_MAP[] = {
@@ -157,6 +221,10 @@ struct reg_spec *parse_yaml(const char *filename, int *num_reg_specs) {
       [STATE_NAMED_VALUE] = "named-value",
       [STATE_NAMED_VALUE_MAP] = "named-value-map",
       [STATE_NAMED_VALUE_MAP_STR_VAL] = "named-value-map-str-val",
+      [STATE_REG_TYPE] = "reg-type",
+      [STATE_REG_TYPE_LIST] = "reg-type-list",
+      [STATE_REG_TYPE_MAP] = "reg-type-map",
+      [STATE_REG_TYPE_MAP_STR_VAL] = "reg-type-map-str-val",
   };
   yaml_event_t event;
   char cur_key[MAX_KEY_LEN] = {0};
@@ -164,9 +232,20 @@ struct reg_spec *parse_yaml(const char *filename, int *num_reg_specs) {
   struct reg_spec *cur_spec = NULL;
   int num_specs = 0;
   struct reg *cur_reg = NULL;
+  // cur_reg_type is where field/named_values parsing deposits data.
+  // Anonymous (inline fields on a reg) and named (top-level reg_types)
+  // are allocated and filled through the same append_reg_type path — the
+  // only difference is where/when the name is set. Pointer is valid
+  // within the scope of one reg or one named reg_type entry; the next
+  // append invalidates earlier pointers, so don't cache across scopes.
+  struct reg_type *cur_reg_type = NULL;
   struct field *cur_field = NULL;
   struct named_value *cur_named_value = NULL;
   struct named_values_list *cur_named_values_list = NULL;
+  // end_field_state selects the map state to return to when the field list
+  // closes — either STATE_REG_MAP (inline fields on a reg) or
+  // STATE_REG_TYPE_MAP (fields on a named reg_type).
+  enum parse_states end_field_state = STATE_START;
   do {
     if (!yaml_parser_parse(&parser, &event)) {
       report_parser_problem(&parser);
@@ -233,6 +312,8 @@ struct reg_spec *parse_yaml(const char *filename, int *num_reg_specs) {
         strncpy(cur_key, (char *)event.data.scalar.value, MAX_KEY_LEN);
         if (strcmp(cur_key, "regs") == 0) {
           state = STATE_REG;
+        } else if (strcmp(cur_key, "reg_types") == 0) {
+          state = STATE_REG_TYPE;
         } else {
           state = STATE_REGSPEC_MAP_STR_VAL;
         }
@@ -266,9 +347,6 @@ struct reg_spec *parse_yaml(const char *filename, int *num_reg_specs) {
       case YAML_SEQUENCE_START_EVENT:
         state = STATE_REG_LIST;
         break;
-      case YAML_MAPPING_END_EVENT:
-        state = STATE_REGSPEC;
-        break;
       default:
         report_unexpected_event(&event, YAML_SEQUENCE_START_EVENT,
                                 "parsing reg value");
@@ -278,7 +356,11 @@ struct reg_spec *parse_yaml(const char *filename, int *num_reg_specs) {
     case STATE_REG_LIST:
       switch (event.type) {
       case YAML_SEQUENCE_END_EVENT:
-        state = STATE_REG;
+        // Back to the regspec map so the next key (regs or reg_types or
+        // the regspec MAPPING_END) can be routed. Earlier versions of
+        // this parser bounced through STATE_REG, which only accepted
+        // MAPPING_END — that required `regs:` to be the last key.
+        state = STATE_REGSPEC_MAP;
         break;
       case YAML_MAPPING_START_EVENT:
         state = STATE_REG_MAP;
@@ -287,9 +369,9 @@ struct reg_spec *parse_yaml(const char *filename, int *num_reg_specs) {
             realloc(cur_spec->regs, cur_spec->num_regs * sizeof(struct reg));
         cur_reg = &cur_spec->regs[cur_spec->num_regs - 1];
         memset(cur_reg, 0, sizeof(struct reg));
-        cur_reg->bit_width = BIT_OFFSET_INVALID;
         cur_reg->byte_offset = BYTE_OFFSET_INVALID;
-        cur_reg->type = REG_TYPE_RW;
+        cur_reg->access = REG_ACCESS_RW;
+        cur_reg_type = NULL;
         break;
       default:
         report_unexpected_event(&event, YAML_MAPPING_START_EVENT,
@@ -300,11 +382,24 @@ struct reg_spec *parse_yaml(const char *filename, int *num_reg_specs) {
     case STATE_REG_MAP:
       switch (event.type) {
       case YAML_MAPPING_END_EVENT:
+        // End of reg: if this reg accumulated inline layout data (an
+        // anonymous reg_type was allocated), finalize its name from the
+        // reg name and record the reference so the resolver picks it up.
+        // If cur_reg->name is NULL the validator will complain; don't
+        // strdup(NULL) here.
+        if (cur_reg_type != NULL && cur_reg_type->name == NULL &&
+            cur_reg->name != NULL) {
+          cur_reg_type->name = strdup(cur_reg->name);
+          cur_reg->type_name = strdup(cur_reg->name);
+        }
+        cur_reg_type = NULL;
         state = STATE_REG_LIST;
         break;
       case YAML_SCALAR_EVENT:
         strncpy(cur_key, (char *)event.data.scalar.value, MAX_KEY_LEN);
         if (strcmp(cur_key, "fields") == 0) {
+          ensure_reg_type(cur_spec, &cur_reg_type);
+          end_field_state = STATE_REG_MAP;
           state = STATE_FIELD;
         } else {
           state = STATE_REG_MAP_STR_VAL;
@@ -327,20 +422,22 @@ struct reg_spec *parse_yaml(const char *filename, int *num_reg_specs) {
           cur_reg->byte_offset =
               strtoul((char *)event.data.scalar.value, NULL, 0);
         } else if (strcmp(cur_key, "bit_width") == 0) {
-          cur_reg->bit_width =
+          ensure_reg_type(cur_spec, &cur_reg_type)->bit_width =
               strtoul((char *)event.data.scalar.value, NULL, 0);
-        } else if (strcmp(cur_key, "type") == 0) {
+        } else if (strcmp(cur_key, "access") == 0) {
           if (strcmp((char *)event.data.scalar.value, "r") == 0) {
-            cur_reg->type = REG_TYPE_R;
+            cur_reg->access = REG_ACCESS_R;
           } else if (strcmp((char *)event.data.scalar.value, "w") == 0) {
-            cur_reg->type = REG_TYPE_W;
+            cur_reg->access = REG_ACCESS_W;
           } else if (strcmp((char *)event.data.scalar.value, "rw") == 0) {
-            cur_reg->type = REG_TYPE_RW;
+            cur_reg->access = REG_ACCESS_RW;
           } else {
-            report_issue(&event, "Invalid register type '%s'",
+            report_issue(&event, "Invalid register access '%s'",
                          (char *)event.data.scalar.value);
             return NULL;
           }
+        } else if (strcmp(cur_key, "type") == 0) {
+          cur_reg->type_name = strdup((char *)event.data.scalar.value);
         } else {
           report_issue(&event, "Unexpected key in register '%s'", cur_key);
           return NULL;
@@ -352,7 +449,8 @@ struct reg_spec *parse_yaml(const char *filename, int *num_reg_specs) {
         if (strcmp(cur_key, "named_values") == 0) {
           state = STATE_NAMED_VALUE;
           end_named_value_state = STATE_REG_MAP;
-          cur_named_values_list = &cur_reg->named_values_list;
+          cur_named_values_list =
+              &ensure_reg_type(cur_spec, &cur_reg_type)->named_values_list;
         } else {
           report_issue(&event, "Unexpected key in field spec '%s'", cur_key);
           return NULL;
@@ -376,14 +474,15 @@ struct reg_spec *parse_yaml(const char *filename, int *num_reg_specs) {
     case STATE_FIELD_LIST:
       switch (event.type) {
       case YAML_SEQUENCE_END_EVENT:
-        state = STATE_REG_MAP;
+        state = end_field_state;
         break;
       case YAML_MAPPING_START_EVENT:
         state = STATE_FIELD_MAP;
-        cur_reg->num_fields++;
-        cur_reg->fields = realloc(cur_reg->fields,
-                                  cur_reg->num_fields * sizeof(struct field));
-        cur_field = &cur_reg->fields[cur_reg->num_fields - 1];
+        cur_reg_type->num_fields++;
+        cur_reg_type->fields = realloc(
+            cur_reg_type->fields,
+            cur_reg_type->num_fields * sizeof(struct field));
+        cur_field = &cur_reg_type->fields[cur_reg_type->num_fields - 1];
         memset(cur_field, 0, sizeof(struct field));
         cur_field->bit_offset = BIT_OFFSET_INVALID;
         cur_field->bit_width = BIT_OFFSET_INVALID;
@@ -521,9 +620,98 @@ struct reg_spec *parse_yaml(const char *filename, int *num_reg_specs) {
         return NULL;
       }
       break;
+    case STATE_REG_TYPE:
+      switch (event.type) {
+      case YAML_SEQUENCE_START_EVENT:
+        state = STATE_REG_TYPE_LIST;
+        break;
+      default:
+        report_unexpected_event(&event, YAML_SEQUENCE_START_EVENT,
+                                "parsing reg_types value");
+        return NULL;
+      }
+      break;
+    case STATE_REG_TYPE_LIST:
+      switch (event.type) {
+      case YAML_SEQUENCE_END_EVENT:
+        cur_reg_type = NULL;
+        state = STATE_REGSPEC_MAP;
+        break;
+      case YAML_MAPPING_START_EVENT:
+        state = STATE_REG_TYPE_MAP;
+        cur_reg_type = append_reg_type(cur_spec);
+        break;
+      default:
+        report_unexpected_event(&event, YAML_MAPPING_START_EVENT,
+                                "parsing reg_types list");
+        return NULL;
+      }
+      break;
+    case STATE_REG_TYPE_MAP:
+      switch (event.type) {
+      case YAML_MAPPING_END_EVENT:
+        state = STATE_REG_TYPE_LIST;
+        break;
+      case YAML_SCALAR_EVENT:
+        strncpy(cur_key, (char *)event.data.scalar.value, MAX_KEY_LEN);
+        if (strcmp(cur_key, "fields") == 0) {
+          end_field_state = STATE_REG_TYPE_MAP;
+          state = STATE_FIELD;
+        } else {
+          state = STATE_REG_TYPE_MAP_STR_VAL;
+        }
+        break;
+      default:
+        report_unexpected_event(&event, YAML_MAPPING_END_EVENT,
+                                "parsing reg_type map");
+        return NULL;
+      }
+      break;
+    case STATE_REG_TYPE_MAP_STR_VAL:
+      switch (event.type) {
+      case YAML_SCALAR_EVENT:
+        if (strcmp(cur_key, "name") == 0) {
+          cur_reg_type->name = strdup((char *)event.data.scalar.value);
+        } else if (strcmp(cur_key, "description") == 0) {
+          cur_reg_type->description = strdup((char *)event.data.scalar.value);
+        } else if (strcmp(cur_key, "bit_width") == 0) {
+          cur_reg_type->bit_width =
+              strtoul((char *)event.data.scalar.value, NULL, 0);
+        } else {
+          report_issue(&event, "Unexpected key in reg_type '%s'", cur_key);
+          return NULL;
+        }
+        cur_key[0] = '\0';
+        state = STATE_REG_TYPE_MAP;
+        break;
+      case YAML_SEQUENCE_START_EVENT:
+        if (strcmp(cur_key, "named_values") == 0) {
+          state = STATE_NAMED_VALUE;
+          end_named_value_state = STATE_REG_TYPE_MAP;
+          cur_named_values_list = &cur_reg_type->named_values_list;
+        } else {
+          report_issue(&event, "Unexpected key in reg_type '%s'", cur_key);
+          return NULL;
+        }
+        break;
+      default:
+        report_unexpected_event(&event, YAML_SCALAR_EVENT,
+                                "parsing reg_type string value");
+        return NULL;
+      }
+      break;
     }
 
   } while (event.type != YAML_STREAM_END_EVENT);
+  yaml_parser_delete(&parser);
+  fclose(input);
+  for (int i = 0; i < num_specs; i++) {
+    if (!resolve_reg_types(&spec[i])) {
+      fprintf(stderr, "Failed to resolve register types for spec '%s'\n",
+              spec[i].name);
+      return NULL;
+    }
+  }
   *num_reg_specs = num_specs;
   return spec;
 }

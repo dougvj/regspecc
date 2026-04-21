@@ -9,10 +9,10 @@ enum reg_width {
   REG_SIZE_64 = 64,
 };
 
-enum reg_type {
-  REG_TYPE_RW = 3,
-  REG_TYPE_R = 1,
-  REG_TYPE_W = 2,
+enum reg_access {
+  REG_ACCESS_RW = 3,
+  REG_ACCESS_R = 1,
+  REG_ACCESS_W = 2,
 };
 
 #define BYTE_OFFSET_INVALID 0xFFFFFFFF
@@ -60,8 +60,17 @@ struct field {
   struct named_values_list named_values_list;
 };
 
-struct reg {
-  // Name of the register
+// A reg_type is a register layout (bit_width + fields + register-level
+// named values). Every reg references exactly one reg_type. Types can be
+// named and shared across multiple regs (e.g. PCI BAR0..5 share one
+// layout), or anonymous — inline `fields:` on a reg parses as an
+// anonymous reg_type whose name equals the reg's name. Inline fields are
+// not a separate data-model path; they are an anonymous instance of the
+// same abstraction.
+struct reg_type {
+  // The name of the layout. For anonymous types (inline fields on a reg),
+  // the parser sets this to the reg's name so the generator can emit
+  // enums identically for both named and anonymous layouts.
   const char *name;
   // Operational description
   const char *description;
@@ -71,14 +80,28 @@ struct reg {
   int num_fields;
   // fields array
   struct field *fields;
-  // Offset of the register in the register map
-  uint32_t byte_offset;
-  // Type of the register
-  enum reg_type type;
   // Default reset value of the register. Only applies to parts of the register
   // that are not covered by fields
   max_field_size_t reset_value;
   struct named_values_list named_values_list;
+};
+
+struct reg {
+  // Name of the register
+  const char *name;
+  // Operational description
+  const char *description;
+  // Offset of the register in the register map
+  uint32_t byte_offset;
+  // Access mode of the register (R, W, or RW)
+  enum reg_access access;
+  // Raw name from YAML's `type:` attribute, NULL if the reg declared its
+  // layout inline. Resolved to `type` by a post-parse pass.
+  const char *type_name;
+  // Resolved pointer into reg_spec->reg_types. Non-NULL after resolve for
+  // every reg: points at a named type if `type_name` was set, else at the
+  // anonymous type the parser created from inline `fields:`.
+  struct reg_type *type;
 };
 
 struct reg_spec {
@@ -92,6 +115,11 @@ struct reg_spec {
   struct reg *regs;
   // Registers organized by their offset?
   struct reg *regs_map;
+  // Pool of all register layouts in this spec — both named (shared across
+  // multiple regs) and anonymous (one-per-reg from inline fields). Regs
+  // point in via their `type` member.
+  int num_reg_types;
+  struct reg_type *reg_types;
 };
 
 #endif

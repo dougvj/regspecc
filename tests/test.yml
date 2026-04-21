@@ -1,8 +1,33 @@
 - name: Example
   description: Example Description
+  reg_types:
+    - name: Counter
+      description: >
+        A reusable 16-bit counter layout. Demonstrates a named reg_type
+        shared across multiple register instances at different offsets.
+      bit_width: 16
+      fields:
+        - name: Value
+          description: Counter value
+          bit_offset: 0
+          bit_width: 12
+        - name: Flags
+          description: Status flags
+          bit_offset: 12
+          bit_width: 4
+          named_values:
+            - name: Idle
+              value: 0
+            - name: Running
+              value: 1
+            - name: Done
+              value: 2
   regs:
     - name: Register
-      description: test
+      description: >
+        Inline-fields register. Exercises the anonymous-reg_type path —
+        the parser synthesizes a reg_type whose name matches this reg.
+      bit_width: 32
       byte_offset: 0x0
       fields:
         - name: boolean
@@ -28,4 +53,12 @@
           bit_width: 29
           named_values:
             - name: reset
-            - value: 0x1ffffff
+              value: 0x1ffffff
+    - name: CounterA
+      description: First instance of the shared Counter layout.
+      type: Counter
+      byte_offset: 0x4
+    - name: CounterB
+      description: Second instance of the shared Counter layout.
+      type: Counter
+      byte_offset: 0x8
